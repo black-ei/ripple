@@ -19,6 +19,12 @@ test('Ripple is a single-file loop instrument', () => {
   assert.match(html, /DELETE_ARM_MS = 5000/);
   assert.match(html, /function armDelete/);
   assert.doesNotMatch(html, /startRerecord/);
+  assert.match(html, /function toggleSolo/);
+  assert.match(html, /function refreshMix/);
+  assert.match(html, /function undo/);
+  assert.match(html, /function redo/);
+  assert.match(html, /let solo = null;/);
+  assert.match(html, /let undoStack = \[\];/);
   assert.match(html, /encodeWav/);
   assert.match(html, /id="rhythmBtn"/);
   assert.match(html, /id="rhythmSheet"/);
@@ -598,3 +604,81 @@ test('stopLayerSource() disconnects the layer gain after the fade', () => {
   run();
   assert.deepEqual(calls, ['stop', 'source', 'gain']);
 });
+
+test('undo and redo walk a command stack and drop the redo on a new edit', () => {
+  const context = load([slice('pushCommand'), slice('undo'), slice('redo')], {
+    undoStack: [],
+    redoStack: [],
+    processing: false,
+    starting: false,
+    renderChrome() {},
+  });
+  const log = [];
+  const a = { undo: () => log.push('undo-a'), redo: () => log.push('redo-a') };
+  const b = { undo: () => log.push('undo-b'), redo: () => log.push('redo-b') };
+  context.pushCommand(a);
+  context.pushCommand(b);
+  assert.equal(context.undoStack.length, 2);
+  context.undo();
+  assert.deepEqual(log, ['undo-b']);
+  context.redo();
+  assert.deepEqual(log, ['undo-b', 'redo-b']);
+  context.undo();
+  context.undo();
+  assert.deepEqual(log, ['undo-b', 'redo-b', 'undo-b', 'undo-a']);
+  assert.equal(context.undoStack.length, 0);
+  assert.equal(context.redoStack.length, 2);
+  context.pushCommand({ undo() {}, redo() {} });
+  assert.equal(context.redoStack.length, 0, 'new command clears redo');
+});
+
+test('undo stack is capped at 20 commands', () => {
+  const context = load([slice('pushCommand')], { undoStack: [], redoStack: [] });
+  for (let i = 0; i < 25; i += 1) {
+    context.pushCommand({ undo() {}, redo() {} });
+  }
+  assert.equal(context.undoStack.length, 20);
+});
+
+test('undo and redo are inert while processing or starting', () => {
+  const context = load([slice('pushCommand'), slice('undo'), slice('redo')], {
+    undoStack: [],
+    redoStack: [],
+    processing: false,
+    starting: false,
+    renderChrome() {},
+  });
+  let undone = 0;
+  context.pushCommand({ undo: () => { undone += 1; }, redo() {} });
+  context.processing = true;
+  context.undo();
+  assert.equal(undone, 0, 'processing blocks undo');
+  context.processing = false;
+  context.starting = true;
+  context.undo();
+  assert.equal(undone, 0, 'starting blocks undo');
+});
+
+test('refreshMix honours solo over mute and falls back to per-layer mute', () => {
+  const gains = [];
+  const context = load([slice('refreshMix')], {
+    ac: { currentTime: 0 },
+    solo: null,
+    layers: [0, 1, 2].map((i) => ({
+      muted: i === 1,
+      gain: { gain: { setTargetAtTime(v) { gains.push(v); } } },
+    })),
+  });
+  context.refreshMix();
+  assert.deepEqual(gains, [1, 0, 1]);
+  gains.length = 0;
+  context.layers.forEach((layer) => { layer.muted = false; });
+  context.solo = 1;
+  context.refreshMix();
+  assert.deepEqual(gains, [0, 1, 0], 'solo silences everything but the soloed layer');
+  gains.length = 0;
+  context.layers[1].muted = true;
+  context.refreshMix();
+  assert.deepEqual(gains, [0, 0, 0], 'a muted soloed layer stays silent');
+});
+

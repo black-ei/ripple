@@ -592,6 +592,10 @@
   let processing = false;
   let pendingDelete = null;
   let longPress = null;
+  let solo = null;
+  let undoStack = [];
+  let redoStack = [];
+  let lastTap = null;
 
   let inputLevel = 0;
   let hover = -1;
@@ -781,12 +785,17 @@
     }
 
     if (mode === 'playing') {
-      if (layers.length >= MAX_LAYERS) {
-        setHint('五层已满', '点环静音 · 长按删除 · 或重置');
+      if (solo !== null) {
+        setHint(
+          `独奏第 ${solo + 1} 层`,
+          '双击圆环退出 · 点环静音 · 长按删除',
+        );
+      } else if (layers.length >= MAX_LAYERS) {
+        setHint('五层已满', '点环静音 · 双击独奏 · 长按删除');
       } else {
         setHint(
           '轻触叠加一层',
-          `点环静音 · 长按删除 · ${layers.length} / ${MAX_LAYERS}`,
+          `点环静音 · 双击独奏 · 长按删除 · ${layers.length} / ${MAX_LAYERS}`,
         );
       }
       return;
@@ -1275,6 +1284,9 @@
       }
     }
     layers = [];
+    solo = null;
+    undoStack = [];
+    redoStack = [];
     resetLoop();
     clearLongPress();
     processing = false;
@@ -1772,7 +1784,7 @@
   function startOverdub() {
     if (!ac || !recorder || !loopLen) return;
     if (layers.length >= MAX_LAYERS) {
-      flash('五层已满', '点环静音 · 长按圆环删除', 1600);
+      flash('五层已满', '点环静音 · 双击独奏 · 长按删除', 1600);
       return;
     }
     beginCountIn('overdub');
@@ -1834,20 +1846,38 @@
     if (auto) flash('这一层完成', '已经到 30 秒上限', 1400);
   }
 
+  function refreshMix() {
+    if (!ac) return;
+    layers.forEach((layer, index) => {
+      const audible =
+        solo === null ? !layer.muted : index === solo && !layer.muted;
+      layer.gain.gain.setTargetAtTime(audible ? 1 : 0, ac.currentTime, 0.03);
+    });
+  }
+
   function toggleMute(index) {
     const layer = layers[index];
     if (!layer || !ac || pendingDelete) return;
     layer.muted = !layer.muted;
-    layer.gain.gain.setTargetAtTime(
-      layer.muted ? 0 : 1,
-      ac.currentTime,
-      0.03,
-    );
+    refreshMix();
     announce(
       layer.muted
         ? `第 ${index + 1} 层已静音`
         : `第 ${index + 1} 层已恢复`,
     );
+  }
+
+  function toggleSolo(index) {
+    if (!layers[index] || !ac || pendingDelete) return;
+    if (solo === index) {
+      solo = null;
+      refreshMix();
+      announce('已退出独奏');
+      return;
+    }
+    solo = index;
+    refreshMix();
+    announce(`第 ${index + 1} 层独奏`);
   }
 
   function resetLoop() {
@@ -1902,6 +1932,88 @@
     if (message) flash('已取消删除', message, 1200);
   }
 
+  function removeLayerAt(index) {
+    const layer = layers[index];
+    if (!layer) return null;
+    const snapshot = {
+      index,
+      id: layer.id,
+      buffer: layer.buffer,
+      color: layer.color,
+      peaks: layer.peaks,
+      muted: layer.muted,
+      loopN,
+      loopLen,
+      epoch,
+    };
+    layers.splice(index, 1);
+    pathCache.delete(layer.id);
+    if (solo === index) solo = null;
+    else if (solo !== null && solo > index) solo -= 1;
+    layer.gain.gain.setTargetAtTime(0, ac.currentTime, 0.02);
+    stopLayerSource(layer, 80);
+    return snapshot;
+  }
+
+  function restoreLayerAt(snapshot) {
+    if (!ac) return;
+    const wasEmpty = !layers.length;
+    if (wasEmpty) {
+      loopN = snapshot.loopN;
+      loopLen = snapshot.loopLen;
+      epoch = snapshot.epoch;
+    }
+    const at = ac.currentTime + 0.05;
+    const gain = ac.createGain();
+    gain.gain.setValueAtTime(0.0001, at);
+    gain.gain.linearRampToValueAtTime(1, at + 0.025);
+    gain.connect(master);
+
+    const source = ac.createBufferSource();
+    source.buffer = snapshot.buffer;
+    source.loop = true;
+    source.loopStart = 0;
+    source.loopEnd = snapshot.buffer.duration;
+    source.connect(gain);
+    source.start(at, phaseAt(at) % snapshot.buffer.duration);
+
+    const layer = {
+      id: snapshot.id,
+      buffer: snapshot.buffer,
+      gain,
+      source,
+      muted: snapshot.muted,
+      color: snapshot.color,
+      peaks: snapshot.peaks,
+    };
+    const index = Math.min(snapshot.index, layers.length);
+    layers.splice(index, 0, layer);
+    refreshMix();
+    return layer;
+  }
+
+  function pushCommand(command) {
+    undoStack.push(command);
+    redoStack = [];
+    if (undoStack.length > 20) undoStack.shift();
+  }
+
+  function undo() {
+    if (!undoStack.length || processing || starting) return;
+    const command = undoStack.pop();
+    command.undo();
+    redoStack.push(command);
+    renderChrome();
+  }
+
+  function redo() {
+    if (!redoStack.length || processing || starting) return;
+    const command = redoStack.pop();
+    command.redo();
+    undoStack.push(command);
+    renderChrome();
+  }
+
   function confirmDelete() {
     const plan = pendingDelete;
     if (!plan) return;
@@ -1914,21 +2026,36 @@
       return;
     }
 
-    layers.splice(index, 1);
-    pathCache.delete(plan.layer.id);
-    plan.layer.gain.gain.setTargetAtTime(0, ac.currentTime, 0.02);
-    stopLayerSource(plan.layer, 80);
+    const snapshot = removeLayerAt(index);
+    if (!snapshot) {
+      renderChrome();
+      return;
+    }
+    pushCommand({
+      type: 'delete',
+      snapshot,
+      undo: () => {
+        restoreLayerAt(snapshot);
+        if (layers.length) setMode('playing');
+        announce(`已恢复第 ${snapshot.index + 1} 层`);
+      },
+      redo: () => {
+        const at = layers.findIndex((layer) => layer.id === snapshot.id);
+        if (at >= 0) removeLayerAt(at);
+        announce(`第 ${snapshot.index + 1} 层已删除`);
+      },
+    });
 
     if (!layers.length) {
       resetLoop();
       setMode('idle');
-      flash('已删除最后一层', '循环已清空', 1600);
+      flash('已删除最后一层', '循环已清空 · 可撤销', 1600);
       announce('最后一层已删除，现场已重置');
       return;
     }
 
     renderChrome();
-    flash(`已删除第 ${index + 1} 层`, `还剩 ${layers.length} 层`, 1600);
+    flash(`已删除第 ${index + 1} 层`, `还剩 ${layers.length} 层 · 可撤销`, 1600);
     announce(`第 ${index + 1} 层已删除`);
   }
 
@@ -1949,18 +2076,81 @@
       recorder.stop().catch(() => {});
     }
 
+    const snapshot = {
+      loopN,
+      loopLen,
+      epoch,
+      layers: layers.map((layer) => ({
+        id: layer.id,
+        buffer: layer.buffer,
+        color: layer.color,
+        peaks: layer.peaks,
+        muted: layer.muted,
+      })),
+    };
+
     layers.forEach((layer) => {
       if (ac) layer.gain.gain.setTargetAtTime(0, ac.currentTime, 0.02);
       stopLayerSource(layer, 80);
     });
 
     layers = [];
+    solo = null;
     inputLevel = 0;
     clearLongPress();
     processing = false;
     resetLoop();
     setMode('idle');
-    flash('已重置', '所有层已移除', 1400);
+
+    pushCommand({
+      type: 'reset',
+      snapshot,
+      undo: () => {
+        if (!ac) return;
+        loopN = snapshot.loopN;
+        loopLen = snapshot.loopLen;
+        epoch = snapshot.epoch;
+        const at = ac.currentTime + 0.05;
+        snapshot.layers.forEach((meta, index) => {
+          const gain = ac.createGain();
+          gain.gain.setValueAtTime(0.0001, at);
+          gain.gain.linearRampToValueAtTime(1, at + 0.025);
+          gain.connect(master);
+          const source = ac.createBufferSource();
+          source.buffer = meta.buffer;
+          source.loop = true;
+          source.loopStart = 0;
+          source.loopEnd = meta.buffer.duration;
+          source.connect(gain);
+          source.start(at, phaseAt(at) % meta.buffer.duration);
+          layers.push({
+            id: meta.id,
+            buffer: meta.buffer,
+            gain,
+            source,
+            muted: meta.muted,
+            color: meta.color,
+            peaks: meta.peaks,
+          });
+        });
+        refreshMix();
+        setMode('playing');
+        announce('已恢复所有层');
+      },
+      redo: () => {
+        layers.forEach((layer) => {
+          if (ac) layer.gain.gain.setTargetAtTime(0, ac.currentTime, 0.02);
+          stopLayerSource(layer, 80);
+        });
+        layers = [];
+        solo = null;
+        resetLoop();
+        setMode('idle');
+        announce('现场已重置');
+      },
+    });
+
+    flash('已重置', '所有层已移除 · 可撤销', 1400);
     announce('现场已重置');
   }
 
@@ -2336,7 +2526,8 @@
       longPress && longPress.index === index && !longPress.triggered,
     );
     const muted = layer.muted;
-    const ghosted = muted;
+    const soloedOut = solo !== null && solo !== index;
+    const ghosted = muted || soloedOut;
     const path = waveformPath(layer, radius);
 
     g.save();
@@ -2428,6 +2619,14 @@
       g.arc(cx, cy, radius + 8, 0, Math.PI * 2);
       g.strokeStyle = rgba(target ? '#ff5a36' : color, 0.2);
       g.lineWidth = 1;
+      g.stroke();
+    }
+
+    if (solo === index) {
+      g.beginPath();
+      g.arc(cx, cy, radius + 6, 0, Math.PI * 2);
+      g.strokeStyle = rgba(color, 0.6);
+      g.lineWidth = 1.6;
       g.stroke();
     }
 
@@ -2935,7 +3134,17 @@
     longPress = null;
     try { canvas.releasePointerCapture?.(press.pointerId); } catch {}
     if (!press.triggered && !pendingDelete && mode === 'playing') {
-      toggleMute(press.index);
+      const now = performance.now();
+      const doubleTap =
+        lastTap &&
+        lastTap.index === press.index &&
+        now - lastTap.time < 400;
+      lastTap = { index: press.index, time: now };
+      if (doubleTap) {
+        toggleSolo(press.index);
+      } else {
+        toggleMute(press.index);
+      }
     }
   });
 
@@ -3010,7 +3219,23 @@
       return;
     }
 
-    if (event.metaKey || event.ctrlKey || event.altKey) return;
+    if (event.metaKey || event.ctrlKey) {
+      const key = event.key.toLowerCase();
+      if (key === 'z') {
+        event.preventDefault();
+        if (event.shiftKey) redo();
+        else undo();
+        return;
+      }
+      if (key === 'y') {
+        event.preventDefault();
+        redo();
+        return;
+      }
+      return;
+    }
+
+    if (event.altKey) return;
     const key = event.key.toLowerCase();
 
     if (event.code === 'Escape') {
@@ -3074,6 +3299,9 @@
         layers: layers.length,
         loopLen,
         muted: layers.map((layer) => layer.muted),
+        solo,
+        canUndo: undoStack.length > 0,
+        canRedo: redoStack.length > 0,
         monitorOn,
         audioState: ac ? ac.state : null,
         audioError: audioError ? audioError.main : null,
@@ -3102,6 +3330,9 @@
       };
     },
     mute: toggleMute,
+    solo: toggleSolo,
+    undo,
+    redo,
     reset: resetAll,
     armDelete,
     cancelDelete,

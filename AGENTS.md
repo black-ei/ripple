@@ -8,7 +8,7 @@ Ripple 是一个单文件浏览器循环工作站：
 
 - 打开页面 → 轻触中心 → 一小节倒数 → 录第一层 → 再轻触结束，声音变成循环
 - 继续轻触中心也会先倒数一小节，再叠加，最多 5 层
-- 点圆环静音；长按圆环进入删除确认
+- 点圆环静音；双击圆环独奏；长按圆环进入删除确认
 - 右上角：节奏胶囊、监听、导出 WAV、重置；节奏胶囊打开按需的节奏面板
 
 线上地址：https://black-ei.github.io/ripple/
@@ -64,6 +64,7 @@ AGENTS.md                  本文件
 | 轻触中心（counting） | 取消倒数，不产生新层 |
 | 切到后台标签页 / 窗口（counting） | 自动取消倒数，不产生新层 |
 | 轻触圆环 | 静音 / 恢复该层 |
+| 双击圆环（playing） | 独奏该层（其余层静音）；再双击同一层或双击另一层退出独奏。只影响实时混音，不改变 `muted`，不进入 WAV 导出 |
 | 长按圆环 520ms | 进入该层删除确认，不立即删除 |
 | 删除确认中轻触中心 | 确认删除该层 |
 | 删除确认中按 `Esc` / 点画布其他位置 / 等 5 秒 | 取消删除。右上角监听按钮是例外：确认期间它仍可点，点了既不确认也不取消 |
@@ -78,6 +79,8 @@ AGENTS.md                  本文件
 | `Esc` | 关闭节奏 sheet、取消倒数或删除确认 |
 | `E` | 导出 WAV |
 | `1`–`5` | 静音对应层 |
+| `Cmd` / `Ctrl + Z` | 撤销（删除 / 重置） |
+| `Cmd` / `Ctrl + Shift + Z`、`Ctrl + Y` | 重做 |
 
 倒数长度固定为一小节。4/4 四拍、3/4 三拍、6/8 六拍；重音层级 `levels`：`2` 强拍、`1` 次级、`0` 弱拍（6/8 第 4 拍为 `1`）。BPM 指每分钟脉冲数，范围 40–240 整数。录音节拍器默认关闭；倒数 click 始终可听；视觉节拍始终运行。倒数与录音 click 必须明显区分、听感柔和；录音结束即停止节拍器。速度/拍号在 counting / recording / overdubbing / processing / 删除确认期间禁用；录音 click 开关在 counting / recording / overdubbing 时仍可用。
 
@@ -90,7 +93,7 @@ AGENTS.md                  本文件
 - PWA、Service Worker、manifest
 - 二次确认清空
 
-删除确认就是当前的安全机制；没有撤销。若用户要求重新加入上述能力，先确认交互，再动代码。
+删除确认仍是删除的显式安全网（先长按、再点中心确认），但确认删除与重置都进入命令历史，可 `Cmd/Ctrl+Z` 撤销、`Cmd/Ctrl+Shift+Z` 重做。撤销历史用内存中的 buffer 快照，上限 20 步，不持久化。麦克风断开时清空历史。若用户要求重新加入「顶栏撤销按钮」等上述能力，先确认交互，再动代码。
 
 ### 删除语义
 
@@ -98,6 +101,13 @@ AGENTS.md                  本文件
 - 删除最后一层：调用 `resetLoop()`，回到 `idle`。
 - 删除确认 5 秒超时自动取消；目标层在确认期间仍正常播放，确认后才淡出。
 - 目标层加红色描边，中心显示红色 `×` + `LAYER N`；不要改回琥珀色或重录图标。
+- 删除与重置都推入 `undoStack`（`pushCommand()`），`undo()`/`redo()` 用 `removeLayerAt()`/`restoreLayerAt()` 原语往返。删除命令快照记录被删层的 `buffer/color/peaks/muted/id` 与当时的 `loopN/loopLen/epoch`；恢复最后一层时同时恢复循环参数。撤销后 `solo` 索引要随数组前移/后移校正。
+
+### 独奏语义
+
+- `solo` 为 null 或层索引；`refreshMix()` 统一计算每层 audible：`solo === null ? !muted : index === solo && !muted`。
+- 独奏只影响实时混音，不改 `muted`，不进 `OfflineAudioContext` 导出图（导出仍只过滤 `muted`）。
+- 双击判定在 `pointerup`，同层 400ms 内第二次 tap 触发 `toggleSolo()`；单击仍 `toggleMute()`。双击只对 `playing` 状态生效。
 
 ## 5. 音频架构
 
@@ -185,7 +195,7 @@ phase   = ((now - epoch) / loopLen) mod 1
 
 ## 8. 验证清单
 
-- [ ] `node --test "tests/*.test.mjs"` 通过（当前 32 项）
+- [ ] `node --test "tests/*.test.mjs"` 通过（当前 36 项）
 - [ ] `http://127.0.0.1:4173` 返回 200
 - [ ] 控制台无 error；预期麦克风失败只有一条 `console.warn`
 - [ ] 第一层与叠加都先倒数；4/4 / 3/4 / 6/8 的拍数正确
@@ -196,8 +206,10 @@ phase   = ((now - epoch) / loopLen) mod 1
 - [ ] 录音/叠加期间速度/拍号禁用，录音节拍器开关可用
 - [ ] 2 层现场：点环静音、长按进入删除确认、中心确认删除
 - [ ] 取消删除后层数不变
+- [ ] 双击圆环独奏该层、再双击退出；独奏层外圈高亮、其余层变暗
+- [ ] `Cmd/Ctrl+Z` 撤销删除/重置后层数与 buffer 恢复；`Cmd/Ctrl+Shift+Z` 重做
 - [ ] 重置后 `idle` / 0 层
-- [ ] WAV 头为 `RIFF` / `WAVE`，离线图不含 click
+- [ ] WAV 头为 `RIFF` / `WAVE`，离线图不含 click，也不含被独奏压掉的层
 - [ ] 移动端 390×844 无溢出、无遮挡；320px 顶部四个控件不换行
 - [ ] 拒绝麦克风后 `audioState` 为 null，不进入倒数
 - [ ] 没有临时文件被 `git add`
@@ -221,5 +233,5 @@ curl -s https://black-ei.github.io/ripple/ | grep -E 'rhythmBtn|rhythmSheet|draw
 - 不要 `git push --force`、改写历史、删除用户分支。
 - 不要把 `index.html` 拆成多文件或引入构建链。
 - 不要用外部网络请求、分析脚本、远程字体或第三方 UI 库。
-- 不要在未确认交互的情况下重新加入撤销、重录、演示模式或 PWA。
+- 不要在未确认交互的情况下重新加入重录、演示模式或 PWA。
 - 不要声称“音频听起来正常”；代理无法听音，只验证状态、缓冲区和导出结构。
