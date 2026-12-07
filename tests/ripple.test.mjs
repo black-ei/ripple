@@ -611,6 +611,8 @@ test('undo and redo walk a command stack and drop the redo on a new edit', () =>
     redoStack: [],
     processing: false,
     starting: false,
+    mode: 'playing',
+    settlePlayback() {},
     renderChrome() {},
   });
   const log = [];
@@ -646,6 +648,8 @@ test('undo and redo are inert while processing or starting', () => {
     redoStack: [],
     processing: false,
     starting: false,
+    mode: 'playing',
+    settlePlayback() {},
     renderChrome() {},
   });
   let undone = 0;
@@ -680,5 +684,195 @@ test('refreshMix honours solo over mute and falls back to per-layer mute', () =>
   context.layers[1].muted = true;
   context.refreshMix();
   assert.deepEqual(gains, [0, 0, 0], 'a muted soloed layer stays silent');
+});
+
+/* ------------------------------------------------------------------ */
+/* Undo a take, hold the session, latency compensation                 */
+/* ------------------------------------------------------------------ */
+
+test('a recorded take is a command: undo removes it, redo puts it back', () => {
+  const log = [];
+  const globals = {
+    layers: [{ id: 7, buffer: {}, color: '#a', peaks: [], muted: false }],
+    loopN: 48000,
+    loopLen: 1,
+    epoch: 5,
+    UNDO_OFFER_MS: 6000,
+    undoStack: [],
+    redoStack: [],
+    undoOfferTimer: 0,
+    performance: { now: () => 0 },
+    window: { setTimeout: () => 1 },
+    clearTimeout() {},
+    renderChrome() {},
+    announce(text) { log.push(text); },
+    removeLayerAt(index) {
+      log.push(`remove:${index}`);
+      return globals.layers.splice(index, 1)[0];
+    },
+    restoreLayerAt(snapshot) {
+      log.push(`restore:${snapshot.id}`);
+      globals.layers.push({ id: snapshot.id });
+    },
+    resetLoop() { log.push('resetLoop'); },
+    setMode(mode) { log.push(`mode:${mode}`); },
+  };
+  const context = load(
+    [slice('pushCommand'), slice('offerUndo'), slice('pushRecordCommand')],
+    globals,
+  );
+
+  context.pushRecordCommand(globals.layers[0]);
+  assert.equal(context.undoStack.length, 1);
+  assert.equal(context.undoStack[0].type, 'record');
+  assert.equal(context.undoStack[0].snapshot.id, 7);
+  assert.equal(context.undoStack[0].snapshot.loopN, 48000);
+
+  log.length = 0;
+  context.undoStack[0].undo();
+  assert.deepEqual(log, ['remove:0', 'resetLoop', 'mode:idle', '已撤销第 1 层']);
+  assert.equal(globals.layers.length, 0, 'the last take leaves an empty loop');
+
+  log.length = 0;
+  context.undoStack[0].redo();
+  assert.deepEqual(log, ['restore:7', 'mode:playing', '已恢复第 1 层']);
+});
+
+test('undo and redo rebuild a held session before calling it playing', () => {
+  let settled = null;
+  const context = load([slice('undo'), slice('redo')], {
+    undoStack: [{ undo() {}, redo() {} }],
+    redoStack: [],
+    processing: false,
+    starting: false,
+    mode: 'stopped',
+    settlePlayback(wasStopped) { settled = wasStopped; },
+    renderChrome() {},
+  });
+  context.undo();
+  assert.equal(settled, true);
+  assert.match(slice('settlePlayback'), /if \(!wasStopped\) return;/);
+  assert.match(slice('settlePlayback'), /restartLayers\(\);\n {4}setMode\('playing'\);/);
+});
+
+test('stopLayerSource disconnects the gain it captured, not a later one', () => {
+  let run = null;
+  const context = load(
+    [slice('stopLayerSource')],
+    { window: { setTimeout(fn) { run = fn; } } },
+  );
+  const calls = [];
+  const layer = {
+    gain: { disconnect() { calls.push('old'); } },
+    source: { stop() {}, disconnect() {} },
+  };
+  context.stopLayerSource(layer, 80);
+  layer.gain = { disconnect() { calls.push('new'); } };
+  run();
+  assert.deepEqual(calls, ['old']);
+});
+
+test('restartLayers rebuilds every source from the top of the loop', () => {
+  const audio = fakeAudio();
+  let mixed = 0;
+  const layers = [1, 2].map((id) => ({
+    id,
+    buffer: { duration: 2 },
+    gain: { gain: { setTargetAtTime() {} }, disconnect() {} },
+    source: null,
+    muted: id === 2,
+  }));
+  const context = load(
+    [slice('stopLayerSource'), slice('restartLayers')],
+    {
+      ac: audio.ac,
+      master: {},
+      layers,
+      epoch: 0,
+      refreshMix() { mixed += 1; },
+      window: { setTimeout() {} },
+    },
+  );
+  context.restartLayers();
+  assert.equal(context.epoch, 0.06);
+  assert.deepEqual(audio.starts.map((s) => s.when), [0.06, 0.06]);
+  assert.equal(mixed, 1);
+  for (const layer of layers) {
+    assert.ok(layer.source, 'a source is back');
+    assert.notEqual(layer.gain.disconnect, undefined);
+  }
+});
+
+test('a centre tap acts on release, a hold stops the session', () => {
+  const timers = fakeTimers();
+  const calls = [];
+  const context = load(
+    [slice('beginCenterPress'), slice('endCenterPress'), slice('cancelCenterPress')],
+    {
+      LONG_PRESS_MS: 520,
+      centerPress: null,
+      performance: { now: () => 0 },
+      window: { setTimeout: timers.setTimeout, clearTimeout: timers.clearTimeout },
+      clearTimeout: timers.clearTimeout,
+      act() { calls.push('act'); },
+      toggleHold() { calls.push('hold'); },
+    },
+  );
+
+  context.beginCenterPress(1, null);
+  assert.ok(context.centerPress, 'the press is armed');
+  context.endCenterPress(1, null);
+  assert.deepEqual(calls, ['act'], 'a short press acts');
+  assert.equal(context.centerPress, null);
+
+  context.beginCenterPress(2, null);
+  timers.fire(2);
+  assert.deepEqual(calls, ['act', 'hold'], 'a full hold stops instead of acting');
+  assert.equal(context.centerPress, null);
+  context.endCenterPress(2, null);
+  assert.deepEqual(calls, ['act', 'hold'], 'releasing after a hold does nothing');
+
+  context.beginCenterPress(3, null);
+  const cancelled = timers.list.length;
+  context.cancelCenterPress();
+  assert.equal(context.centerPress, null);
+  assert.equal(timers.list[cancelled - 1].cleared, true, 'the hold timer is cleared');
+  timers.list[cancelled - 1].fn();
+  assert.deepEqual(calls, ['act', 'hold'], 'a cancelled press never fires');
+});
+
+test('outputLatency adds base and output latency, clamps and tolerates gaps', () => {
+  const context = load([slice('outputLatency')], { ac: null });
+  assert.equal(context.outputLatency(), 0, 'no context, no latency');
+  context.ac = { baseLatency: 0.01, outputLatency: 0.02 };
+  assert.ok(Math.abs(context.outputLatency() - 0.03) < 1e-9);
+  context.ac = { baseLatency: undefined, outputLatency: undefined };
+  assert.equal(context.outputLatency(), 0, 'Safari exposes neither');
+  context.ac = { baseLatency: 1, outputLatency: 1 };
+  assert.equal(context.outputLatency(), 0.5, 'clamped');
+  context.ac = { baseLatency: -1, outputLatency: 0 };
+  assert.equal(context.outputLatency(), 0, 'never negative');
+});
+
+test('writeIndex shifts an overdub earlier and wraps around the loop', () => {
+  const { writeIndex } = load([slice('writeIndex')]);
+  assert.equal(writeIndex(0, 100, 0), 0);
+  assert.equal(writeIndex(0.5, 100, 10), 40);
+  assert.equal(writeIndex(0.05, 100, 10), 95, 'wraps backwards past zero');
+  assert.equal(writeIndex(0, 100, 250), 50, 'a shift longer than the loop still wraps');
+});
+
+test('the hold gesture and the take history are wired into the app', () => {
+  assert.match(html, /id="undoOffer"/);
+  assert.match(slice('renderChrome'), /ui\.undoOffer\.hidden = !\(undoOfferUntil && undoStack\.length\);/);
+  assert.match(slice('renderChrome'), /stopped: '从头播放',/);
+  assert.match(slice('act'), /if \(mode === 'stopped'\) \{/);
+  assert.match(slice('stopOverdub'), /const shift = Math\.round\(outputLatency\(\) \* sampleRate\);/);
+  assert.match(slice('stopOverdub'), /let index = writeIndex\(phaseStart, loopN, shift\);/);
+  assert.match(slice('stopFirst'), /pushRecordCommand\(layer\);/);
+  assert.match(script, /hold: toggleHold,/);
+  assert.match(script, /latency: outputLatency\(\),/);
+  assert.match(slice('toggleHold'), /if \(!ac \|\| processing \|\| starting \|\| pendingDelete \|\| sheetOpen\) return;/);
+  assert.match(slice('handleReset'), /mode !== 'playing' && mode !== 'stopped'/);
 });
 

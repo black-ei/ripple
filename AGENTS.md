@@ -47,7 +47,7 @@ AGENTS.md                  本文件
 
 ### 界面
 
-- **一个画布、一个中心圆、同心环**。不要加时间线、混音器、轨道列表或新手引导；不要加常驻面板。唯一允许的按需表面是节奏胶囊展开的 transient rhythm sheet。
+- **一个画布、一个中心圆、同心环**。不要加时间线、混音器、轨道列表或新手引导；不要加常驻面板。唯一允许的按需表面是节奏胶囊展开的 transient rhythm sheet，以及命令入栈后 6 秒内出现在底部提示区的 transient 撤销入口（`#undoOffer`，不是顶栏按钮）。
 - 界面文案保持中文、短句、克制；不要加装饰性文案。
 - 中心圆是唯一主按钮；辅助工具只放在右上角。节奏 sheet 是右上角节奏胶囊的展开，不是新的常驻工具。
 - 保持黑色背景、低饱和彩色圆环、留白和安静的动效。
@@ -62,6 +62,8 @@ AGENTS.md                  本文件
 | 轻触中心（playing） | 一小节倒数 → 开始叠加，已有层继续播放 |
 | 轻触中心（overdubbing） | 结束叠加 |
 | 轻触中心（counting） | 取消倒数，不产生新层 |
+| 轻触中心（stopped） | 从循环第一拍重播（`restartLayers()`），不进倒数；要叠加再轻触一次 |
+| 长按中心 520ms（playing / stopped） | 停 / 起全场（`toggleHold()`）：停住所有层但保留 buffer、`loopLen`、各层 `muted`；再长按或轻触从第一拍重播。counting / recording / overdubbing / processing / 删除确认 / sheet 打开时不响应 |
 | 切到后台标签页 / 窗口（counting） | 自动取消倒数，不产生新层 |
 | 轻触圆环 | 静音 / 恢复该层 |
 | 双击圆环（playing） | 独奏该层（其余层静音）；再双击同一层或双击另一层退出独奏。只影响实时混音，不改变 `muted`，不进入 WAV 导出 |
@@ -73,14 +75,15 @@ AGENTS.md                  本文件
 | 节奏 sheet 打开时按 `Space` / `E` / `1`–`5` | 不触发画布动作 |
 | 节奏 sheet 的速度/拍号 | 速度 40–240 整数，滑杆步进 1，− / + 微调 1，数值只读；只影响视觉节拍、下一次倒数和录音 click；counting / recording / overdubbing / processing / 删除确认期间禁用（`tempoLocked()`） |
 | 节奏 sheet 的录音节拍器 关/开 | 默认关；只控制 recording / overdubbing 的 click；倒数始终可听；录音中途可切换 |
-| 视觉节拍 | counting / recording / overdubbing / playing 始终显示；idle / processing 不显示 |
-| 重置按钮 | 立即清空所有层，回到空白 |
+| 视觉节拍 | counting / recording / overdubbing / playing 始终显示；idle / processing / stopped 不显示 |
+| 重置按钮 | 立即清空所有层，回到空白；playing 与 stopped 都可用 |
 | `Space` / `Enter` | 焦点在中心圆或不在任何按钮上时等同于中心动作；counting 时取消；删除确认时确认删除。焦点在其他按钮上时按浏览器默认激活那个按钮；`closeRhythmSheet()` 会把焦点移回节奏胶囊，所以关掉 sheet 后紧接着按会重开它 |
 | `Esc` | 关闭节奏 sheet、取消倒数或删除确认 |
 | `E` | 导出 WAV |
 | `1`–`5` | 静音对应层 |
-| `Cmd` / `Ctrl + Z` | 撤销（删除 / 重置） |
+| `Cmd` / `Ctrl + Z` | 撤销（录音 / 删除 / 重置，最近一步） |
 | `Cmd` / `Ctrl + Shift + Z`、`Ctrl + Y` | 重做 |
+| 底部「撤销」 | 命令入栈后 6 秒内出现，点它等于 `undo()`；`undo()`/`redo()` 或麦克风断开后立即隐藏 |
 
 倒数长度固定为一小节。4/4 四拍、3/4 三拍、6/8 六拍；重音层级 `levels`：`2` 强拍、`1` 次级、`0` 弱拍（6/8 第 4 拍为 `1`）。BPM 指每分钟脉冲数，范围 40–240 整数。录音节拍器默认关闭；倒数 click 始终可听；视觉节拍始终运行。倒数与录音 click 必须明显区分、听感柔和；录音结束即停止节拍器。速度/拍号在 counting / recording / overdubbing / processing / 删除确认期间禁用；录音 click 开关在 counting / recording / overdubbing 时仍可用。
 
@@ -94,6 +97,21 @@ AGENTS.md                  本文件
 - 二次确认清空
 
 删除确认仍是删除的显式安全网（先长按、再点中心确认），但确认删除与重置都进入命令历史，可 `Cmd/Ctrl+Z` 撤销、`Cmd/Ctrl+Shift+Z` 重做。撤销历史用内存中的 buffer 快照，上限 20 步，不持久化。麦克风断开时清空历史。若用户要求重新加入「顶栏撤销按钮」等上述能力，先确认交互，再动代码。
+
+### 撤销语义
+
+- 三种命令都进 `undoStack`：`record`（`pushRecordCommand()`，在 `stopFirst`/`stopOverdub` 里 `addLayer` 之后调用）、`delete`、`reset`。
+- 录音命令的快照记录该层的 `buffer/color/peaks/muted/id` 与当时的 `loopN/loopLen/epoch`；`undo` 用 `removeLayerAt()` 移除该层，层清空时 `resetLoop()` 回 `idle`，否则回 `playing`；`redo` 用 `restoreLayerAt()` 放回（空层时同时恢复循环参数）。
+- 撤销录音**不需要二次确认**：撤销本身可重做。删除仍保留长按 + 中心确认，因为它是显式的破坏性动作。
+- 中心圆的手势分工：轻触 = 前进（在 `pointerup` 触发 `act()`），长按 520ms = `toggleHold()`。`beginCenterPress/endCenterPress/cancelCenterPress` 管理这次按压；长按触发后释放不再触发 `act()`。
+
+### 停住语义（`stopped`）
+
+- `stopAll()`：只停 source，保留每层的 `buffer/color/peaks/muted` 与 `loopN/loopLen`；`stopped` 下 `epoch` 失效，`draw()` 把相位钉在 0，视觉拍环不显示。
+- `restartLayers()`：为每层重建 gain + source，`source.start(at, 0)` 从循环第一拍开始，并把 `epoch` 设为 `at`，随后 `refreshMix()` 恢复静音/独奏状态。
+- `stopped` 不是 busy 状态：速度/拍号可改、导出可用、重置可用；`armDelete()` 仍只在 `playing` 生效。
+- 在 `stopped` 下执行 `undo()`/`redo()` 会走 `settlePlayback(wasStopped)`：有层则 `restartLayers()` 回 `playing`，无层则 `resetLoop()` 回 `idle`。
+- `stopLayerSource()` 必须捕获调用时的 `layer.gain`：重启会替换 `layer.gain`，迟到的定时器不能断开新 gain。
 
 ### 删除语义
 
@@ -153,6 +171,7 @@ phase   = ((now - epoch) / loopLen) mod 1
 - 叠加倒数的重音按 `offset` 计算，不假设倒数第一拍是小节重拍。
 - 视觉拍环锚点：counting 用 `countIn.start`，recording/overdubbing 用 `record.start`，playing 用 `epoch`；使用当前 BPM/拍号的 `levels`。若第一层不是整拍，拍环与循环回绕可能不重合，不量化 `loopLen`。
 - 叠加使用预旋转 buffer：把 PCM 从 `phaseStart * loopN` 写回循环时间轴，越界回绕。
+- **监听延迟补偿**：`outputLatency()` = `baseLatency + outputLatency`（缺失时为 0，上限 0.5s）。`stopOverdub` 用 `writeIndex(phaseStart, loopN, shift)` 把写入位置前移 `shift = round(latency * sampleRate)` 帧并回绕，让叠加层落在「听到的位置」而不是音频时钟位置。第一层不做补偿（没有可对齐的参考）。不要改 `record.phase` 的含义。
 - 播放时每个 `AudioBufferSourceNode` 使用相同 buffer 长度，并按当前相位设置 offset。
 
 ### 导出
@@ -167,7 +186,7 @@ phase   = ((now - epoch) / loopLen) mod 1
 - UI 文案中文；变量、函数、注释英文。
 - 所有颜色通过现有 CSS 变量与 `COLORS` 数组；`rgba()` helper 只接受十六进制色值。
 - Canvas 的 dpr 上限为 2；保持 `prefers-reduced-motion` 分支。
-- 保持 `window.__RIPPLE__` 调试接口可用，新增状态时同步更新 `state`。
+- 保持 `window.__RIPPLE__` 调试接口可用，新增状态时同步更新 `state`（当前含 `latency`，并导出 `hold`）。
 - 尊重 `aria-live`、按钮 `aria-label`、键盘操作和移动端安全区。
 - 改中文文案时优先使用 `edit`/`write` 工具，保持 UTF-8；不要用 PowerShell `Set-Content` 直接改中文文件（历史上会破坏编码）。
 
@@ -185,7 +204,9 @@ phase   = ((now - epoch) / loopLen) mod 1
    - 录音节拍器默认关；录音中打开/关闭 `metronomeSound` / `metronome` 同步；倒数 click 不受影响
    - 4/4 / 3/4 / 6/8 视觉拍环 4/3/6 段；counting/recording/overdubbing/playing 有，idle/processing 无
    - 录音 2 层、点环静音、长按删除确认、中心确认、取消、重置
-   - `window.__RIPPLE__.state` 中 `countIn`、`metronomeSound`、`metronome`、`visualBeat`、`record.start`、`starting`、`recorderMode` 与状态一致
+   - 撤销/重做刚录的一层（含唯一一层回到 `idle`）；底部撤销入口出现与消失
+   - 长按中心停住 / 轻触重播；倒数中长按无效；`stopped` 下重置与撤销
+   - `window.__RIPPLE__.state` 中 `countIn`、`metronomeSound`、`metronome`、`visualBeat`、`record.start`、`starting`、`recorderMode`、`latency` 与状态一致
    - WAV 导出返回 RIFF/WAVE 且字节数正确；节拍器不在导出图
    - 390×844 与 320px 宽度移动端布局；顶部只四个控件
    - 无麦克风路径：错误提示正确，不创建 AudioContext，不进入倒数
@@ -195,7 +216,7 @@ phase   = ((now - epoch) / loopLen) mod 1
 
 ## 8. 验证清单
 
-- [ ] `node --test "tests/*.test.mjs"` 通过（当前 36 项）
+- [ ] `node --test "tests/*.test.mjs"` 通过（当前 44 项）
 - [ ] `http://127.0.0.1:4173` 返回 200
 - [ ] 控制台无 error；预期麦克风失败只有一条 `console.warn`
 - [ ] 第一层与叠加都先倒数；4/4 / 3/4 / 6/8 的拍数正确
@@ -208,6 +229,11 @@ phase   = ((now - epoch) / loopLen) mod 1
 - [ ] 取消删除后层数不变
 - [ ] 双击圆环独奏该层、再双击退出；独奏层外圈高亮、其余层变暗
 - [ ] `Cmd/Ctrl+Z` 撤销删除/重置后层数与 buffer 恢复；`Cmd/Ctrl+Shift+Z` 重做
+- [ ] `Cmd/Ctrl+Z` 撤销刚录的一层；撤销唯一一层回到 `idle` 且 `loopLen` 为 0；重做恢复层与 `loopLen`
+- [ ] 录完一层后底部出现「撤销」，6 秒后或撤销/重做后消失
+- [ ] 长按中心进入 `stopped`，层数与 `loopLen` 不变；轻触从第一拍重播且不倒数；倒数中长按无效
+- [ ] `stopped` 下重置可用；`stopped` 下撤销会回到 `playing`
+- [ ] `state.latency` 为数值，`stopOverdub` 的写入位置按它前移
 - [ ] 重置后 `idle` / 0 层
 - [ ] WAV 头为 `RIFF` / `WAVE`，离线图不含 click，也不含被独奏压掉的层
 - [ ] 移动端 390×844 无溢出、无遮挡；320px 顶部四个控件不换行
